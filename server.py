@@ -16,6 +16,9 @@ import time
 import asyncio
 from typing import Optional, List, Dict, Any
 from enum import Enum
+import base64
+import io
+from pathlib import Path
 import httpx
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from mcp.server.fastmcp import FastMCP
@@ -457,7 +460,7 @@ class AddProductImageInput(BaseModel):
     product_id:  int            = Field(..., description="Product ID to add the image to")
     src:         Optional[str]  = Field(
         default=None,
-        description="Remote HTTPS URL Shopify will fetch the image from. Use this OR attachment, not both.",
+        description="Remote HTTPS URL Shopify will fetch the image from. Use this OR attachment OR file_path.",
     )
     attachment:  Optional[str]  = Field(
         default=None,
@@ -466,9 +469,25 @@ class AddProductImageInput(BaseModel):
             "files like AI-generated PNGs. Must be paired with filename."
         ),
     )
+    file_path:   Optional[str]  = Field(
+        default=None,
+        description=(
+            "Absolute path to a local image file (PNG, JPG, WEBP). The server reads, "
+            "optionally resizes/compresses, and base64-encodes it for Shopify. "
+            "Avoids passing huge base64 strings. filename auto-derived if not provided."
+        ),
+    )
+    max_size:    Optional[int]  = Field(
+        default=None,
+        description="Max width/height in px for resizing (e.g. 800). Only with file_path. Preserves aspect ratio.",
+    )
+    quality:     Optional[int]  = Field(
+        default=85, ge=1, le=100,
+        description="JPEG quality 1-100 when compressing file_path images. Default 85.",
+    )
     filename:    Optional[str]  = Field(
         default=None,
-        description="Required when using attachment. Example: 'hero-lifestyle.png'. Controls CDN filename/alt default.",
+        description="Required with attachment. Auto-derived with file_path. Example: 'hero.png'.",
     )
     alt:         Optional[str]  = Field(default=None, description="Alt text (SEO + accessibility)")
     position:    Optional[int]  = Field(default=None, ge=1, description="1-indexed display order (1 = primary)")
@@ -481,7 +500,6 @@ class AddProductImageInput(BaseModel):
     @classmethod
     def _strip_data_prefix(cls, v):
         if isinstance(v, str) and v.startswith("data:"):
-            # Accept data:image/png;base64,AAAA... and keep only the payload
             if "," in v:
                 return v.split(",", 1)[1]
         return v
@@ -495,24 +513,43 @@ async def shopify_add_product_image(params: AddProductImageInput) -> str:
     """
     APPEND a single image to an existing product (does not replace existing images).
 
-    Two modes:
-      1. Remote URL — pass `src` (Shopify fetches the image, ideal for supplier CDN / AliExpress).
-      2. Base64 attachment — pass `attachment` + `filename` (ideal for AI-generated PNGs you have locally).
+    Three modes:
+      1. Remote URL — pass `src` (Shopify fetches the image).
+      2. Base64 attachment — pass `attachment` + `filename`.
+      3. File path — pass `file_path` (server reads, resizes, compresses, base64-encodes).
 
-    Exactly one of src/attachment must be supplied.
+    Exactly one of src/attachment/file_path must be supplied.
     """
     try:
-        if bool(params.src) == bool(params.attachment):
-            raise ValueError("Provide exactly ONE of `src` (remote URL) or `attachment` (base64 bytes).")
+        sources = sum(bool(x) for x in [params.src, params.attachment, params.file_path])
+        if sources != 1:
+            raise ValueError("Provide exactly ONE of `src`, `attachment`, or `file_path`.")
         if params.attachment and not params.filename:
             raise ValueError("`filename` is required when using `attachment`.")
 
         image: Dict[str, Any] = {}
+
+        # --- file_path mode: read, resize, compress, base64-encode ---
+        if params.file_path:
+            from PIL import Image as PILImage
+            fp = Path(params.file_path)
+            if not fp.exists():
+                raise FileNotFoundError(f"Image file not found: {params.file_path}")
+            img = PILImage.open(fp)
+            if img.mode in ("RGBA", "P"):
+                img = img.convert("RGB")
+            if params.max_size:
+                img.thumbnail((params.max_size, params.max_size), PILImage.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=params.quality or 85)
+            image["attachment"] = base64.b64encode(buf.getvalue()).decode()
+            image["filename"] = params.filename or (fp.stem + ".jpg")
+
         if params.src:
             image["src"] = params.src
-        if params.attachment:
+        if params.attachment and not params.file_path:
             image["attachment"] = params.attachment
-        if params.filename:
+        if params.filename and "filename" not in image:
             image["filename"] = params.filename
         if params.alt is not None:
             image["alt"] = params.alt
@@ -540,6 +577,7 @@ async def shopify_add_product_image(params: AddProductImageInput) -> str:
         })
     except Exception as e:
         return _error(e)
+
 
 
 class UpdateProductImageInput(BaseModel):
